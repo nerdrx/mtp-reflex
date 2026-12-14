@@ -1,5 +1,5 @@
 name: mtp-reflex
-version: 0.2.0
+version: 0.2.1
 manifest_version: 2
 description: >
   Epistemic reflex — polls Radiance's MTP draft-acceptance (/stats) and, when
