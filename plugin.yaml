@@ -49,6 +49,10 @@ config_schema:
     type: int
     default: 2
     description: "Minimum samples before the first nudge (avoids cold-start false positives)."
+  cooldown:
+    type: int
+    default: 3
+    description: "Minimum delta-samples (≈ turns) between nudges; a sustained uncertain stretch nudges once per cooldown window instead of every turn."
   poll_timeout_s:
     type: float
     default: 2.0

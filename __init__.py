@@ -21,13 +21,16 @@ real, responsive, per-turn confidence number. Measured live: a routine prompt
 ("the capital of France is") deltas ~0.59, a strange/high-entropy prompt
 ("the smell of the colour Tuesday") deltas ~0.49 and crosses a 0.5 threshold.
 
-Two guards keep it honest:
+Three guards keep it honest:
 - **In-flight gate.** With several requests running at once the delta mixes in
   other traffic, so the plugin stays silent while ``in_flight`` exceeds
   ``max_in_flight`` (default 1) and only accumulates clean single-request
   samples.
 - **Cold-start.** A baseline snapshot plus ``min_samples`` warm-up samples must
   accumulate before the first nudge, so it never false-positives on turn one.
+- **Cooldown.** After a nudge the plugin stays quiet for ``cooldown`` more
+  samples (≈ turns), so a sustained uncertain stretch nudges once per cooldown
+  window instead of spamming every single turn.
 
 Design goal: survive Radiance updates. The endpoint and the JSON field paths
 are config, not code. If Radiance renames or moves them, edit the config — no
@@ -54,6 +57,7 @@ _DEFAULTS = {
     "threshold": 0.5,
     "window": 5,
     "min_samples": 2,
+    "cooldown": 3,
     "poll_timeout_s": 2.0,
     "nudge_template": (
         "[Radiance confidence: recent MTP draft acceptance is {acceptance:.0%}, "
@@ -66,6 +70,8 @@ _cfg = dict(_DEFAULTS)
 _window = []                 # recent per-turn acceptance samples
 _lock = threading.Lock()
 _last_positions = None       # cumulative (reached, accepted) counters from the previous poll
+_samples = 0                 # delta-samples appended so far
+_last_nudge = None           # _samples value at the last nudge (cooldown anchor)
 
 
 def _load_config(ctx):
@@ -142,6 +148,7 @@ def _poll():
 
 def nudge_uncertainty(session_id=None, task_id=None, **kwargs):
     """pre_llm_call hook: inject the uncertainty nudge when confidence sags."""
+    global _samples, _last_nudge
     delta, in_flight = _poll()
     if delta is None:
         return None
@@ -154,12 +161,19 @@ def nudge_uncertainty(session_id=None, task_id=None, **kwargs):
         _window.append(delta)
         while len(_window) > int(_cfg["window"]):
             del _window[0]
+        _samples += 1
         if len(_window) < int(_cfg["min_samples"]):
             return None
         mean = sum(_window) / len(_window)
     threshold = float(_cfg["threshold"])
     if mean >= threshold:
         return None
+    # Cooldown: after a nudge, stay quiet for `cooldown` more samples so a
+    # sustained uncertain stretch doesn't spam every single turn.
+    cooldown = int(_cfg["cooldown"])
+    if _last_nudge is not None and (_samples - _last_nudge) < cooldown:
+        return None
+    _last_nudge = _samples
     try:
         text = _cfg["nudge_template"].format(acceptance=mean, threshold=threshold)
     except Exception:

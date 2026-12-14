@@ -115,6 +115,7 @@ config edit, never a plugin rewrite.
 | `threshold`      | `0.5`                          | Mean recent-turn acceptance below this → nudge (raise to ~0.62–0.65 for an eager reflex) |
 | `window`         | `5`                            | Rolling samples to smooth the noisy per-turn delta |
 | `min_samples`    | `2`                            | Samples required before first nudge (no cold-start false positives) |
+| `cooldown`       | `3`                            | Min samples (≈ turns) between nudges — stops a sustained-low stretch from spamming every turn |
 | `poll_timeout_s` | `2.0`                          | HTTP timeout |
 | `nudge_template` | see `plugin.yaml`              | Injected text; `{acceptance}` and `{threshold}` are formatted in |
 
