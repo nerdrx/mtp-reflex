@@ -2,53 +2,70 @@
 
 When the MTP drafter's acceptance rate drops, the model is guessing more than
 it knows — the same "I don't know" signal a small model lacks. This plugin
-polls Radiance's /stats endpoint (the WebUI's own data source), keeps a small
-rolling window, and — when confidence sags below a threshold — injects a
-system-level nudge telling the agent to reach for the web instead of memory.
+polls Radiance's /stats endpoint (the WebUI's own data source) and, when
+confidence sags below a threshold, injects a system-level nudge telling the
+agent to reach for the web instead of memory.
 
-Two guards keep the signal honest:
-- **In-flight gate.** ``draft_accept`` is engine-global. With several requests
-  running at once it reflects *other* traffic as much as this turn, so the
-  plugin stays silent while ``in_flight`` exceeds ``max_in_flight`` (default 1)
-  and only accumulates clean single-request samples.
-- **Cold-start.** ``min_samples`` warm-up samples must accumulate before the
-  first nudge, so turn one never false-positives.
+**The signal is a live per-turn delta, not the global average.** Radiance's
+top-level ``draft_accept`` is a cumulative mean over the whole session (~10^5
+decode steps), so a single uncertain turn barely moves it — it reads as frozen.
+Instead we read ``draft_positions``, which carries cumulative ``reached`` /
+``accepted`` counters per draft position, and compute the *change* between two
+polls::
 
-Design goal: survive Radiance updates. The endpoint URL, the acceptance field,
-and the in-flight field are all config, not code. If Radiance renames or moves
-any of them, edit the config — no plugin change.
+    turn_acceptance = (accepted_now - accepted_prev)
+                      / (reached_now  - reached_prev)
+
+That delta is the acceptance of the tokens generated since the last poll — a
+real, responsive, per-turn confidence number. Measured live: a routine prompt
+("the capital of France is") deltas ~0.59, a strange/high-entropy prompt
+("the smell of the colour Tuesday") deltas ~0.49 and crosses a 0.5 threshold.
+
+Two guards keep it honest:
+- **In-flight gate.** With several requests running at once the delta mixes in
+  other traffic, so the plugin stays silent while ``in_flight`` exceeds
+  ``max_in_flight`` (default 1) and only accumulates clean single-request
+  samples.
+- **Cold-start.** A baseline snapshot plus ``min_samples`` warm-up samples must
+  accumulate before the first nudge, so it never false-positives on turn one.
+
+Design goal: survive Radiance updates. The endpoint and the JSON field paths
+are config, not code. If Radiance renames or moves them, edit the config — no
+plugin change.
 
 Hook contract mirrors ``nowstamp``:
 - ``register(ctx)`` loads config and registers ``pre_llm_call``.
 - ``nudge_uncertainty(...)`` returns ``{"context": ...}`` to inject, or None.
+
+Note on timing: ``pre_llm_call`` fires *before* a turn generates, so the delta
+sampled on turn N reflects the generation of turn N-1. With a rolling window
+that reads as "recent turns have been uncertain -> stay in verify mode," which
+is the useful signal anyway.
 """
 import json
 import threading
-import time
 import urllib.request
-from collections import deque
 
 _DEFAULTS = {
     "endpoint": "http://127.0.0.1:8080/stats",
-    "field": "draft_accept",
+    "positions_field": "draft_positions",
     "in_flight_field": "in_flight",
     "max_in_flight": 1,
     "threshold": 0.5,
     "window": 5,
     "min_samples": 2,
     "poll_timeout_s": 2.0,
-    "cache_ttl_s": 5.0,
     "nudge_template": (
-        "[Radiance confidence: MTP draft acceptance is {acceptance:.0%}, "
-        "below the {threshold:.0%} comfort line — the model is guessing more "
-        "than it knows this turn. Lean on web search for factual claims "
-        "instead of trusting memory.]"
+        "[Radiance confidence: recent MTP draft acceptance is {acceptance:.0%}, "
+        "below the {threshold:.0%} comfort line — the model has been guessing "
+        "more than it knows. Lean on web search for factual claims instead of "
+        "trusting memory.]"
     ),
 }
 _cfg = dict(_DEFAULTS)
-_window = deque(maxlen=_DEFAULTS["window"])
+_window = []                 # recent per-turn acceptance samples
 _lock = threading.Lock()
-_cache = {"acc": None, "in_flight": None, "ts": 0.0}
+_last_positions = None       # cumulative (reached, accepted) counters from the previous poll
 
 
 def _load_config(ctx):
@@ -67,10 +84,8 @@ def _load_config(ctx):
             _cfg[key] = str(val) if isinstance(default, str) else type(default)(val)
         except Exception:
             pass
-    try:
-        _window.maxlen = max(1, int(_cfg["window"]))
-    except Exception:
-        pass
+    while len(_window) > max(1, int(_cfg["window"])):
+        del _window[0]
 
 
 def _get_path(data, dotted):
@@ -85,58 +100,63 @@ def _get_path(data, dotted):
 
 
 def _poll():
-    """Fetch ``(acceptance, in_flight)`` from Radiance, with a short TTL cache.
+    """Fetch ``(delta_acceptance, in_flight)`` from Radiance.
 
-    Returns ``(None, None)`` on failure. Neither value is cached as a nudge
-    trigger by itself — the caller applies the gates.
+    ``delta_acceptance`` is the acceptance of tokens generated since the last
+    poll, computed from the change in the cumulative ``draft_positions``
+    counters. ``None`` when there is no baseline yet or no new generation since
+    the last poll (nothing to learn). ``in_flight`` is ``None`` if unreadable.
     """
-    now = time.time()
-    with _lock:
-        cached_acc = _cache["acc"]
-        age = now - _cache["ts"]
-    if cached_acc is not None and age < float(_cfg["cache_ttl_s"]):
-        return cached_acc, _cache["in_flight"]
+    global _last_positions
     try:
         req = urllib.request.Request(
             _cfg["endpoint"], headers={"Accept": "application/json"}
         )
         with urllib.request.urlopen(req, timeout=float(_cfg["poll_timeout_s"])) as resp:
             data = json.loads(resp.read().decode("utf-8"))
-        acc = _get_path(data, _cfg["field"])
-        acc = float(acc) if acc is not None else None
-        inf = _get_path(data, _cfg["in_flight_field"])
-        inf = int(inf) if inf is not None else None
     except Exception:
-        acc, inf = None, None
-    with _lock:
-        _cache["acc"] = acc
-        _cache["in_flight"] = inf
-        _cache["ts"] = now
-    return acc, inf
+        return None, None
+
+    inf = _get_path(data, _cfg["in_flight_field"])
+    inf = int(inf) if inf is not None else None
+
+    positions = _get_path(data, _cfg["positions_field"])
+    if not isinstance(positions, list):
+        return None, inf
+    cur = []
+    for p in positions:
+        try:
+            cur.append((int(p["reached"]), int(p["accepted"])))
+        except Exception:
+            cur.append((0, 0))
+
+    delta = None
+    if _last_positions is not None and len(_last_positions) == len(cur):
+        dr = sum(c[0] - l[0] for c, l in zip(cur, _last_positions))
+        da = sum(c[1] - l[1] for c, l in zip(cur, _last_positions))
+        if dr > 0:
+            delta = da / dr
+    _last_positions = cur
+    return delta, inf
 
 
 def nudge_uncertainty(session_id=None, task_id=None, **kwargs):
-    """pre_llm_call hook: inject the uncertainty nudge when confidence sags.
-
-    Stays silent when multiple requests are in flight — the acceptance rate is
-    engine-global then, so it reflects other traffic as much as this turn.
-    Contaminated samples are not accumulated, so the rolling window only ever
-    holds clean single-request signal.
-    """
-    acc, in_flight = _poll()
-    if acc is None:
+    """pre_llm_call hook: inject the uncertainty nudge when confidence sags."""
+    delta, in_flight = _poll()
+    if delta is None:
         return None
     # In-flight gate: only act on a clean (single-request) signal. When the
-    # field is missing we can't tell, so we fall back to the threshold logic.
+    # field is unreadable we can't tell, so we fall back to the threshold logic.
     max_inf = int(_cfg["max_in_flight"])
     if in_flight is not None and in_flight > max_inf:
         return None
     with _lock:
-        _window.append(acc)
-        samples = len(_window)
-        if samples < int(_cfg["min_samples"]):
+        _window.append(delta)
+        while len(_window) > int(_cfg["window"]):
+            del _window[0]
+        if len(_window) < int(_cfg["min_samples"]):
             return None
-        mean = sum(_window) / samples
+        mean = sum(_window) / len(_window)
     threshold = float(_cfg["threshold"])
     if mean >= threshold:
         return None
@@ -144,7 +164,7 @@ def nudge_uncertainty(session_id=None, task_id=None, **kwargs):
         text = _cfg["nudge_template"].format(acceptance=mean, threshold=threshold)
     except Exception:
         text = (
-            "[Radiance confidence low: MTP acceptance %.0f%% — "
+            "[Radiance confidence low: recent MTP acceptance %.0f%% — "
             "verify facts with the web.]" % (mean * 100)
         )
     return {"context": text}

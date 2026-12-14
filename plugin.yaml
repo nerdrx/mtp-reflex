@@ -1,11 +1,12 @@
 name: mtp-reflex
-version: 0.1.0
+version: 0.2.0
 manifest_version: 2
 description: >
   Epistemic reflex — polls Radiance's MTP draft-acceptance (/stats) and, when
   confidence sags below a threshold, injects a system note nudging the agent to
-  verify facts with the web instead of trusting memory. Endpoint + field are
-  config, so it survives Radiance updates.
+  verify facts with the web instead of trusting memory. The signal is a live
+  per-turn delta of the draft-position counters, not the frozen session-wide
+  average. Endpoint + field paths are config, so it survives Radiance updates.
 license: MIT
 tags: [radiance, mtp, confidence, epistemic, web-search, reflex]
 provides_hooks:
@@ -18,12 +19,13 @@ config_schema:
       Radiance stats endpoint (the WebUI's own data source). Use the published
       port 127.0.0.1:8080 from the host; 'radiance:8080' only resolves inside
       the Docker network.
-  field:
+  positions_field:
     type: str
-    default: "draft_accept"
+    default: "draft_positions"
     description: >
-      Dotted JSON path to the acceptance rate (0..1). Change this if Radiance
-      renames or relocates the metric — no code edit needed.
+      Dotted JSON path to the per-position draft counter list (each entry has
+      reached/accepted). The plugin diffs these between polls to derive the
+      live per-turn acceptance. Change this if Radiance renames it — no code.
   in_flight_field:
     type: str
     default: "in_flight"
@@ -32,18 +34,17 @@ config_schema:
     type: int
     default: 1
     description: >
-      Stay silent while more than this many requests are in flight. The
-      acceptance rate is engine-global, so concurrent traffic contaminates the
-      signal; only clean single-request samples accumulate. 1 = nudge only when
-      essentially solo.
+      Stay silent while more than this many requests are in flight. Concurrent
+      traffic contaminates the delta; only clean single-request samples
+      accumulate. 1 = nudge only when essentially solo.
   threshold:
     type: float
     default: 0.5
-    description: "Mean acceptance below this triggers the uncertainty nudge."
+    description: "Mean recent-turn acceptance below this triggers the nudge."
   window:
     type: int
     default: 5
-    description: "Rolling window of recent acceptance samples to smooth the signal."
+    description: "Rolling window of recent per-turn acceptance samples to smooth the signal."
   min_samples:
     type: int
     default: 2
@@ -52,15 +53,11 @@ config_schema:
     type: float
     default: 2.0
     description: "HTTP timeout for the stats poll."
-  cache_ttl_s:
-    type: float
-    default: 5.0
-    description: "Re-poll at most once per N seconds; avoids hammering /stats in tool loops."
   nudge_template:
     type: str
     default: >
-      [Radiance confidence: MTP draft acceptance is {acceptance:.0%}, below the
-      {threshold:.0%} comfort line — the model is guessing more than it knows
-      this turn. Lean on web search for factual claims instead of trusting
+      [Radiance confidence: recent MTP draft acceptance is {acceptance:.0%},
+      below the {threshold:.0%} comfort line — the model has been guessing more
+      than it knows. Lean on web search for factual claims instead of trusting
       memory.]
     description: "Injected when acceptance is low. {acceptance} and {threshold} are formatted in."
